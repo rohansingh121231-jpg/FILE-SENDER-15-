@@ -1178,6 +1178,41 @@
             const receiveProgressSize = document.getElementById('receive-progress-size');
 
             const CHUNK_SIZE = 64 * 1024;
+            const TRANSFER_STATE_KEY = 'qrSendTransferState';
+
+            let currentTransferState = null; // In-memory cache of the state
+
+            // --- State Persistence Functions ---
+            function saveTransferState(state) {
+                try {
+                    localStorage.setItem(TRANSFER_STATE_KEY, JSON.stringify(state));
+                    currentTransferState = state;
+                    console.log('💾 State saved:', state);
+                } catch (e) {
+                    console.error('Error saving state to localStorage', e);
+                }
+            }
+
+            function getTransferState() {
+                try {
+                    const storedState = localStorage.getItem(TRANSFER_STATE_KEY);
+                    if (storedState) {
+                        currentTransferState = JSON.parse(storedState);
+                        console.log('✅ State loaded:', currentTransferState);
+                        return currentTransferState;
+                    }
+                } catch (e) {
+                    console.error('Error loading state from localStorage', e);
+                }
+                return null;
+            }
+
+            function clearTransferState() {
+                localStorage.removeItem(TRANSFER_STATE_KEY);
+                currentTransferState = null;
+                console.log('🗑️ State cleared');
+            }
+
 
             let peer = null;
             let currentConnection = null;
@@ -1419,7 +1454,6 @@
                 fileInput.disabled = false;
                 transferStatusEl.textContent = '✅ Ready';
                 
-                // Hide QR container and show "Connected" status
                 qrCodeContainer.style.display = 'none';
                 shareButtonsContainer.style.display = 'none';
                 scanInstructions.style.display = 'block';
@@ -1430,116 +1464,185 @@
                 if (isHost) startHeartbeat();
                 
                 let incomingFileData = [];
-                let fileMetadata = {};
                 let receivedBytes = 0;
+                let currentFileMetadata = null; // Use a local var for metadata
 
-                // Send a 'ready' signal to the other peer
+                // --- Resume Handshake ---
+                // After connecting, check if there's a state to be resumed.
                 setTimeout(() => {
-                    if (currentConnection && currentConnection.open) {
-                        try {
-                            currentConnection.send({ type: 'ready' });
-                        } catch(e) {
-                            console.error("Failed to send ready signal", e);
+                    const existingState = getTransferState();
+                    if (existingState && currentConnection && currentConnection.open) {
+                        if (existingState.role === 'sender' && existingState.status === 'paused') {
+                            console.log('RESUME: I am the sender, requesting resume...');
+                            transferStatusEl.textContent = 'Attempting to resume...';
+                            currentConnection.send({
+                                type: 'resume-request',
+                                file: existingState.file
+                            });
+                        } else if (existingState.role === 'receiver' && existingState.status === 'paused') {
+                            console.log('RESUME: I am the receiver, waiting for sender.');
+                             transferStatusEl.textContent = `Paused: ${existingState.file.name}`;
+                             // The sender will initiate the handshake. We just wait.
                         }
+                    } else {
+                         // No state, send a simple ready signal
+                        try { currentConnection.send({ type: 'ready' }); } catch(e) {}
                     }
-                }, 100);
+                }, 500);
+
 
                 conn.on('data', (data) => {
-                    if (data.type === 'ready') {
-                        statusEl.textContent = '✅ Ready!';
-                        return;
-                    }
-                    
+                    // Business as usual data types
                     if (data.type === 'heartbeat-ping') {
-                        conn.send({ type: 'heartbeat-pong' });
+                        conn.send({ type: 'heartbeat-pong' }); return;
+                    }
+                    if (data.type === 'heartbeat-pong') return;
+                    if (data.type === 'ready') {
+                        statusEl.textContent = '✅ Ready!'; return;
+                    }
+
+                    // --- Resume Handshake Logic ---
+                    if (data.type === 'resume-request') {
+                        console.log('RESUME: Received resume-request', data.file);
+                        const myState = getTransferState();
+                        if (myState && myState.role === 'receiver' && myState.file.name === data.file.name && myState.file.size === data.file.size) {
+                            console.log('RESUME: State matches. Accepting resume.');
+                            conn.send({
+                                type: 'resume-accept',
+                                file: myState.file,
+                                receivedBytes: myState.receivedBytes
+                            });
+                            // Set up receiver state for resuming
+                            currentFileMetadata = myState.file;
+                            receivedBytes = myState.receivedBytes;
+                            isReceiving = true;
+                            hasActiveTransfer = true;
+                            transferStatusEl.textContent = `📥 Resuming ${currentFileMetadata.name}`;
+                            receiveProgressContainer.style.display = 'block';
+                            updateReceiveProgress(receivedBytes, currentFileMetadata.size);
+                        } else {
+                            console.log('RESUME: State does not match. Rejecting.');
+                            conn.send({ type: 'resume-reject' });
+                            clearTransferState(); // Clear my bad state
+                        }
                         return;
                     }
-                    
-                    if (data.type === 'heartbeat-pong') return;
 
+                    if (data.type === 'resume-accept') {
+                        console.log('RESUME: Resume accepted!', data);
+                        const myState = getTransferState();
+                        if (myState && myState.role === 'sender') {
+                            // Resume sending from the offset the receiver has
+                            const file = fileQueue.find(f => f.name === data.file.name && f.size === data.file.size);
+                             if(file){
+                                sendFile(file, data.receivedBytes);
+                             } else {
+                                 console.error("Could not find file to resume");
+                                 conn.send({ type: 'cancel' });
+                                 clearTransferState();
+                             }
+                        }
+                        return;
+                    }
+
+                    if (data.type === 'resume-reject') {
+                        console.log('RESUME: Resume rejected. Starting from beginning.');
+                        const myState = getTransferState();
+                         if (myState && myState.role === 'sender') {
+                            const file = fileQueue.find(f => f.name === myState.file.name && f.size === myState.file.size);
+                            if(file) sendFile(file, 0); // Start from 0
+                         }
+                        return;
+                    }
+
+
+                    // --- Normal File Transfer Logic ---
                     if (data.type === 'metadata') {
-                        fileMetadata = data;
+                        currentFileMetadata = data.file;
                         incomingFileData = [];
                         receivedBytes = 0;
                         isReceiving = true;
                         hasActiveTransfer = true;
                         
-                        transferStatusEl.textContent = `📥 ${fileMetadata.name}`;
-                        receiveProgressContainer.style.display = 'block';
-                        receiveProgressBar.style.width = '0%';
-                        receiveProgressPercentage.textContent = '0%';
-                        receiveProgressSize.textContent = `0 / ${formatBytes(fileMetadata.size)}`;
-
-                        // Show notification
-                        showNotification('Downloading...', {
-                            body: `Receiving: ${fileMetadata.name}`,
-                            icon: 'https://cdn-icons-png.flaticon.com/128/1828/1828770.png' // Download icon
+                        // Save initial state for receiver
+                        saveTransferState({
+                            role: 'receiver',
+                            status: 'receiving',
+                            file: currentFileMetadata,
+                            receivedBytes: 0
                         });
 
+                        transferStatusEl.textContent = `📥 ${currentFileMetadata.name}`;
+                        receiveProgressContainer.style.display = 'block';
+                        updateReceiveProgress(0, currentFileMetadata.size);
+                        showNotification('Downloading...', { body: `Receiving: ${currentFileMetadata.name}` });
+
                     } else if (data.type === 'end') {
-                        const fileBlob = new Blob(incomingFileData, { type: fileMetadata.type });
+                        const fileBlob = new Blob(incomingFileData, { type: currentFileMetadata.type });
                         const downloadUrl = URL.createObjectURL(fileBlob);
                         const a = document.createElement('a');
                         a.href = downloadUrl;
-                        a.download = fileMetadata.name;
-                        document.body.appendChild(a);
+                        a.download = currentFileMetadata.name;
                         a.click();
                         a.remove();
-                        setTimeout(() => URL.revokeObjectURL(downloadUrl), 100);
+                        URL.revokeObjectURL(downloadUrl);
                         
                         transferStatusEl.textContent = `✅ Received`;
                         receiveProgressContainer.style.display = 'none';
                         isReceiving = false;
                         hasActiveTransfer = false;
                         incomingFileData = [];
-
-                        // Show notification
-                        showNotification('Download Complete', {
-                            body: fileMetadata.name,
-                            icon: 'https://cdn-icons-png.flaticon.com/128/709/709664.png' // Checkmark icon
-                        });
+                        clearTransferState(); // SUCCESS
+                        showNotification('Download Complete', { body: currentFileMetadata.name });
 
                     } else if (data.type === 'cancel') {
                         transferStatusEl.textContent = '❌ Cancelled by sender';
-                        incomingFileData = [];
                         receiveProgressContainer.style.display = 'none';
                         isReceiving = false;
                         hasActiveTransfer = false;
+                        incomingFileData = [];
+                        clearTransferState(); // CANCELLED
+                        showNotification('Download Cancelled', { body: 'The sender cancelled the transfer.' });
 
-                        // Show notification
-                        showNotification('Download Cancelled', {
-                            body: 'The sender cancelled the transfer.',
-                            icon: 'https://cdn-icons-png.flaticon.com/128/1828/1828843.png' // Error icon
-                        });
-
-                    } else {
-                        // This is a file chunk (ArrayBuffer)
+                    } else { // This is a file chunk (ArrayBuffer)
                         incomingFileData.push(data);
                         receivedBytes += data.byteLength;
+                        updateReceiveProgress(receivedBytes, currentFileMetadata.size);
                         
-                        const percent = Math.round((receivedBytes / fileMetadata.size) * 100);
-                        receiveProgressBar.style.width = `${percent}%`;
-                        receiveProgressPercentage.textContent = `${percent}%`;
-                        receiveProgressSize.textContent = `${formatBytes(receivedBytes)} / ${formatBytes(fileMetadata.size)}`;
-                    
-                        // Update notification (throttled to every 10%)
-                        if (percent % 10 === 0) {
-                            showNotification('Downloading...', {
-                                body: `${fileMetadata.name} (${percent}%)`,
-                                icon: 'https://cdn-icons-png.flaticon.com/128/1828/1828770.png'
+                        // Update state periodically to avoid too many writes
+                        if (incomingFileData.length % 10 === 0) { // Every 10 chunks
+                            saveTransferState({
+                                role: 'receiver',
+                                status: 'receiving',
+                                file: currentFileMetadata,
+                                receivedBytes: receivedBytes
                             });
                         }
                     }
                 });
 
+                function updateReceiveProgress(bytes, total) {
+                     const percent = total > 0 ? Math.round((bytes / total) * 100) : 0;
+                     receiveProgressBar.style.width = `${percent}%`;
+                     receiveProgressPercentage.textContent = `${percent}%`;
+                     receiveProgressSize.textContent = `${formatBytes(bytes)} / ${formatBytes(total)}`;
+                }
+
                 conn.on('close', () => handleDisconnect('Closed'));
-                conn.on('error', (err) => {
-                    console.error("Connection error:", err);
-                    handleDisconnect('Error');
-                });
+                conn.on('error', (err) => handleDisconnect('Error: ' + err));
                 
-                if (fileQueue.length > 0 && !isSending) {
-                    setTimeout(() => sendNextFileFromQueue(), 500);
+                 // Check if a transfer was paused and should be auto-resumed
+                const pausedState = getTransferState();
+                if (pausedState && pausedState.role === 'sender' && pausedState.file) {
+                    // Re-create a File object mock for the queue. This is tricky.
+                    // For simplicity, we'll just add its metadata. The actual file object
+                    // needs to be re-selected by the user if the page was reloaded.
+                    // A better UX would prompt the user to re-select the file.
+                    // Here, we just prepare the queue for a resume handshake.
+                     fileQueue.push(pausedState.file);
+                     transferStatusEl.textContent = `📁 Paused: ${pausedState.file.name}`;
+                } else if (!isSending) {
+                    sendNextFileFromQueue();
                 }
             }
             
@@ -1565,38 +1668,46 @@
              * UPDATED: This function now clears the hash and reloads the page.
              */
             function handleDisconnect(message) {
-                console.log('⚠ Disconnect:', message);
-                stopHeartbeat();
-                
-                // Set a flag to prevent multiple reloads
-                if (IS_RELOADING) return;
-                IS_RELOADING = true;
+                 console.log('⚠ Disconnect:', message);
+                 stopHeartbeat();
 
-                statusEl.textContent = '⚠️ Disconnected... Reloading...';
-                
-                if (currentConnection) {
-                    try { currentConnection.close(); } catch (e) {}
-                    currentConnection = null;
-                }
-                if (peer && !peer.destroyed) {
-                    try { peer.destroy(); } catch (e) {}
-                    peer = null;
-                }
-                
-                // --- NEW LOGIC ---
-                // Disconnected. Clear the hash and reload.
-                // The app will re-initialize in HOST mode.
-                console.log('🔄 Reverting to host mode by reloading...');
-                window.location.hash = '';
-                window.location.reload();
-                // --- END NEW LOGIC ---
+                 statusEl.textContent = '⚠️ Disconnected';
+                 fileInput.disabled = true;
+
+                 if (isSending) {
+                     transferStatusEl.textContent = 'Paused. Awaiting reconnect...';
+                     // Update the state to 'paused' so it can be resumed
+                     const currentState = getTransferState();
+                     if (currentState && currentState.role === 'sender') {
+                         saveTransferState({ ...currentState, status: 'paused' });
+                     }
+                    showNotification('Connection Lost', {
+                        body: 'Attempting to reconnect and resume...',
+                        icon: 'https://cdn-icons-png.flaticon.com/128/1828/1828843.png'
+                    });
+                 }
+
+                 if (currentConnection) {
+                     try { currentConnection.close(); } catch (e) {}
+                     currentConnection = null;
+                     window.APP_CONNECTION = null;
+                 }
+
+                 const targetId = window.location.hash.substring(1);
+                 if (!isHost && targetId) {
+                     console.log('Attempting to reconnect...');
+                     statusEl.textContent = '⚠️ Reconnecting...';
+                     connectionRetryCount = 0;
+                     setTimeout(() => attemptConnection(targetId), 2500);
+                 } else if (isHost) {
+                     statusEl.textContent = '✅ Ready for new connection';
+                 }
             }
 
             fileInput.addEventListener('change', (event) => {
-                for (const file of event.target.files) {
-                    fileQueue.push(file);
-                }
-                event.target.value = null; // Clear input
+                const newFiles = Array.from(event.target.files);
+                fileQueue.push(...newFiles);
+                event.target.value = null;
                 transferStatusEl.textContent = `📁 ${fileQueue.length} queued`;
                 
                 if (currentConnection && currentConnection.open && !isSending) {
@@ -1605,86 +1716,90 @@
             });
 
             function sendNextFileFromQueue() {
-                if (fileQueue.length === 0) {
-                    isSending = false;
-                    hasActiveTransfer = false;
-                    transferStatusEl.textContent = '✅ All sent!';
+                if (fileQueue.length === 0 || isSending) {
+                    if(!isSending) transferStatusEl.textContent = '✅ All sent!';
                     return;
                 }
                 
-                if (!currentConnection || !currentConnection.open || isSending) return;
+                const file = fileQueue.shift();
+                // We start every new file from offset 0
+                sendFile(file, 0);
+            }
+
+            function sendFile(file, startOffset = 0) {
+                 if (!currentConnection || !currentConnection.open) {
+                     console.log("Cannot send file, not connected.");
+                     fileQueue.unshift(file); // Put it back
+                     return;
+                 }
                 
                 isSending = true;
                 hasActiveTransfer = true;
                 cancelTransfer = false;
-                const file = fileQueue.shift();
                 
-                transferStatusEl.textContent = `📤 ${file.name}`;
+                transferStatusEl.textContent = startOffset > 0 ? `📤 Resuming ${file.name}` : `📤 ${file.name}`;
                 progressContainer.style.display = 'block';
                 
-                const startTime = Date.now();
+                const startTime = Date.now() - (startOffset / CHUNK_SIZE * 100); // Estimate start time for ETA
 
-                try {
-                    currentConnection.send({
-                        type: 'metadata',
-                        name: file.name,
-                        size: file.size,
-                        fileType: file.type
-                    });
-                } catch (e) {
-                    handleDisconnect('Send failed');
-                    return;
+                // Only send metadata if it's a new transfer
+                if (startOffset === 0) {
+                     const fileMetadata = { name: file.name, size: file.size, type: file.type };
+                     try {
+                         currentConnection.send({ type: 'metadata', file: fileMetadata });
+                     } catch(e) { handleDisconnect('Send failed'); return; }
                 }
 
-                let offset = 0;
+                 // Save the initial state for the sender
+                 saveTransferState({
+                     role: 'sender',
+                     status: 'sending',
+                     file: { name: file.name, size: file.size, type: file.type },
+                     sentBytes: startOffset
+                 });
+
+                let offset = startOffset;
                 const reader = new FileReader();
 
                 reader.onload = (e) => {
                     if (cancelTransfer) {
-                        isSending = false;
-                        hasActiveTransfer = false;
-                        fileQueue = []; // Clear queue
-                        progressContainer.style.display = 'none';
-                        transferStatusEl.textContent = '❌ Cancelled';
-                        if(currentConnection && currentConnection.open) {
-                             try {
-                                 currentConnection.send({ type: 'cancel' });
-                             } catch (err) {}
-                        }
+                        console.log('Cancellation detected in file reader, stopping send loop.');
                         return;
                     }
                     
                     if(!currentConnection || !currentConnection.open) {
                         isSending = false;
                         hasActiveTransfer = false;
-                        // Don't call handleDisconnect here, it will be called by conn.on('close')
+                        fileQueue.unshift(file); // Put file back for resume
                         console.error("Connection lost during sending");
+                        // The handleDisconnect function will already be called
                         return;
                     }
                 
                     try {
-                        currentConnection.send(e.target.result); // Send ArrayBuffer
+                        currentConnection.send(e.target.result);
                         offset += e.target.result.byteLength;
                         updateProgress(offset, file.size, startTime);
+                         saveTransferState({ // Update progress in state
+                             ...getTransferState(),
+                             sentBytes: offset
+                         });
+
 
                         if (offset < file.size) {
                             readSlice(offset);
                         } else {
                             currentConnection.send({ type: 'end' });
                             isSending = false;
+                            hasActiveTransfer = false;
                             progressContainer.style.display = 'none';
-
-                            // Show notification
-                            showNotification('Upload Complete', {
-                                body: file.name,
-                                icon: 'https://cdn-icons-png.flaticon.com/128/709/709664.png' // Checkmark icon
-                            });
-
-                            sendNextFileFromQueue(); // Send next file
+                            clearTransferState(); // SUCCESS
+                            showNotification('Upload Complete', { body: file.name });
+                            sendNextFileFromQueue();
                         }
                     } catch (err) {
                         console.error("Send error:", err);
-                        // Don't call handleDisconnect, let the error handler do it
+                        // Let the connection error handler deal with this
                     }
                 };
                 
@@ -1693,6 +1808,7 @@
                     hasActiveTransfer = false;
                     transferStatusEl.textContent = '❌ File Read error';
                     progressContainer.style.display = 'none';
+                    clearTransferState();
                 };
 
                 function readSlice(o) {
@@ -1700,7 +1816,7 @@
                     reader.readAsArrayBuffer(slice);
                 }
                 
-                readSlice(0);
+                readSlice(offset);
             }
             
             function updateProgress(sentBytes, totalBytes, startTime) {
@@ -1744,11 +1860,27 @@
             }
 
             cancelButton.addEventListener('click', () => {
-                cancelTransfer = true;
-                // Show notification
+                if (!isSending) return;
+
+                cancelTransfer = true; // Set the flag
+
+                // Immediately update UI and clean up state
+                isSending = false;
+                hasActiveTransfer = false;
+                fileQueue = []; // Clear queue on cancel
+                progressContainer.style.display = 'none';
+                transferStatusEl.textContent = '❌ Cancelled';
+
+                // Try to notify the other peer
+                if(currentConnection && currentConnection.open) {
+                     try { currentConnection.send({ type: 'cancel' }); } catch (err) {}
+                }
+
+                clearTransferState();
+
                 showNotification('Upload Cancelled', {
                     body: 'The file transfer was cancelled.',
-                    icon: 'https://cdn-icons-png.flaticon.com/128/1828/1828843.png' // Error icon
+                    icon: 'https://cdn-icons-png.flaticon.com/128/1828/1828843.png'
                 });
             });
 
